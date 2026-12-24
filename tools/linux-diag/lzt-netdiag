@@ -161,12 +161,18 @@ case "$cmd" in
         fi
         ;;
     version)
-        printf "speedtest-cli: " ; speedtest-cli --version 2>&1 | head -1
-        printf "iperf3:        " ; iperf3 --version 2>&1 | head -1
-        printf "mtr:           " ; mtr --version 2>&1 | head -1
-        # traceroute writes version to stderr (modern 2.x); capture both
-        printf "traceroute:    " ; traceroute --version 2>&1 | head -1
-        printf "container:     %s\n" "$CONTAINER_NAME"
+        # Cada herramienta puede faltar: se imprime su estado sin abortar el
+        # informe (antes: "orden no encontrada" y el script moría a mitad).
+        for pair in "speedtest-cli:speedtest-cli" "iperf3:iperf3" "mtr:mtr" "traceroute:traceroute"; do
+            label="${pair%%:*}"; bin="${pair##*:}"
+            printf "%-14s " "${label}:"
+            if command -v "$bin" >/dev/null 2>&1; then
+                "$bin" --version 2>&1 | head -1
+            else
+                echo "AUSENTE en el host — exportar: distrobox enter ${CONTAINER_NAME} -- distrobox-export --bin /usr/bin/${bin} --export-path ~/.local/bin/"
+            fi
+        done
+        printf "%-14s %s\n" "container:" "$CONTAINER_NAME"
         ;;
     -h|--help|help|"")
         usage
