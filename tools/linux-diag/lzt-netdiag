@@ -7,13 +7,22 @@
 # only extras are 'host' (local NIC auto-detect) and sensible bash
 # helpers (exit-code-friendly, --help via sed-extract).
 #
+# Since 2026-12-24 it also carries the link diagnostics that the
+# Debian host does NOT get from the distrobox (DNS resolvers, bufferbloat,
+# topology dump and interface A/B). Those live next to this file so the
+# repo stays the single source of truth for the host's network tooling.
+#
 # Why a dispatcher instead of calling the wrappers directly?
 #   - One short command (`lzt-netdiag st --simple`) instead of writing
 #     `distrobox enter arch-loust -- speedtest-cli --simple` every time.
-#   - Tab-completion target (single canonical name → can hook bash-completion).
+#   - Tab-completion target (single canonical name — can hook bash-completion).
 #   - Local-only affordances that the upstream tools don't have:
 #       * `host` → auto-detect Wi-Fi vs Ethernet interface + default route.
 #       * `version` → one-liner showing versions of all 4 tools.
+#       * `dns` → which resolver answers, over which transport, and how fast.
+#       * `bloat` → queue inflation of the real uplink while downloading.
+#       * `topo` → dump the whole link topology (NM, routes, DNS, tailscale).
+#       * `ab` → A/B the same probe through two interfaces (Wi-Fi vs cable).
 #
 # Setup (one-time; only needed if exporting after re-install):
 #   distrobox create -i archlinux:latest -n arch-loust
@@ -31,6 +40,10 @@
 #   lzt-netdiag mtr [-c N] [-w] [-J] host                       # mtr
 #   lzt-netdiag trace host                                      # traceroute
 #   lzt-netdiag host                                            # local NIC info
+#   lzt-netdiag dns [udp|tcp|dot|all]                           # resolver probe
+#   lzt-netdiag bloat [label] [bytes]                           # uplink bloat
+#   lzt-netdiag topo                                            # topology dump
+#   lzt-netdiag ab [iface-a] [iface-b]                           # interface A/B
 #   lzt-netdiag version                                         # all 4 versions
 #   lzt-netdiag (-h | --help | help)
 #
@@ -41,17 +54,23 @@
 #   lzt-netdiag i3 -c 192.168.1.64 -t 5 -u -b 1M         # UDP 1 Mb/s, 5s
 #   lzt-netdiag mtr 192.168.1.64 -c 30 -w                  # wide report
 #   lzt-netdiag mtr -J 192.168.1.64                        # JSON report
+#   lzt-netdiag trace 1.1.1.1
 #   lzt-netdiag host
+#   lzt-netdiag dns all                                    # resolvers + latency
+#   lzt-netdiag bloat cable-2026-12-24                     # queue inflation
+#   lzt-netdiag topo                                       # full topology dump
+#   lzt-netdiag ab enp2s0 wlp3s0                          # cable vs Wi-Fi
 #
 # Exit codes: 0=OK, 1=argument/tool/container error,
 # 127=tool missing in PATH (re-export from arch-loust).
 #
 # Source of truth: this file is the canonical dispatcher. If you need
-# to extend, add a new case below and update the usage block above.
+# to extend it, add a new case below and update the usage block above.
 
 set -euo pipefail
 
 CONTAINER_NAME="${LZT_ARCH_LOUST:-arch-loust}"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 die() {
     echo "lzt-netdiag: $*" >&2
@@ -84,7 +103,7 @@ ensure_container_running() {
     fi
     # Status column varies between distrobox versions (1.4.x: 3rd col;
     # 1.5+: 4th col with STATUS first). Use word-anchored match.
-    if ! echo "$row" | grep -wq "Up"; then
+    if ! echo "$row" | grep -qw "Up"; then
         die "container '${CONTAINER_NAME}' is not Up. Start it: distrobox start ${CONTAINER_NAME}"
     fi
 }
@@ -95,9 +114,116 @@ check_tool() {
         die_missing_tool "tool '${tool}' not exported on host. Re-run: distrobox enter ${CONTAINER_NAME} -- distrobox-export --bin /usr/bin/${tool} --export-path ~/.local/bin/"
 }
 
+# ─────────────────────────────────────────────────────────────────────────────
+# dns — qué resolver responde, por qué transporte, y cuánto tarda
+# ─────────────────────────────────────────────────────────────────────────────
+
+# El gateway de la ruta por defecto (el ONT, normalmente). Se autodetecta:
+# hardcodearlo es lo que dejó al watchdog apuntando al router del edificio
+# durante meses (medido 2026-12-24).
+default_gateway() {
+    ip route show default 2>/dev/null | awk '/default/ {print $3; exit}'
+}
+
+# Los resolvers que se prueban: el del ONT + los públicos que el propio ONT
+# entrega por DHCP (1.1.1.1, 192.168.101.1, 8.8.8.8 — medido 2026-12-24).
+dns_servers() {
+    local gw
+    gw="$(default_gateway)"
+    printf '%s\n' "${gw:-192.168.101.1}" 1.1.1.1 9.9.9.9 8.8.8.8
+}
+
+# El nombre de la sonda. NO usar example.com: el ONT (HGW-91EF61) FILTRA ese
+# nombre en el DNS plano —UDP y TCP 53— y deja expirar la consulta, mientras
+# por DoT (853) responde. Medido 2026-12-24: example.com expira contra 1.1.1.1,
+# 9.9.9.9 y el propio ONT, y responde en 26,6 ms por DoT. Con example.com la
+# sonda midería el filtro, no el resolver.
+DNS_PROBE_NAME="${LZT_NETDIAG_DNS_NAME:-google.com}"
+
+dns_via_dig() {
+    local mode="$1" ns out lat status extra=""
+    [[ "$mode" == "tcp" ]] && extra="+tcp"
+    printf "=== DNS de %s por %s (dig %s) ===\n" "$DNS_PROBE_NAME" "$(echo "$mode" | tr '[:lower:]' '[:upper:]')" "${extra:-udp}"
+    for ns in $(dns_servers); do
+        out="$(dig +noall +stats +time=3 +tries=1 $extra "$DNS_PROBE_NAME" "@$ns" 2>&1 || true)"
+        lat="$(printf '%s' "$out" | awk '/Query time:/ {print $4; exit}')"
+        status="$(printf '%s' "$out" | awk '/status:/ {print $NF; exit}')"
+        if [[ -z "$lat" ]]; then
+            printf "  %-16s %10s  %s\n" "$ns" "TIMEOUT" "${status:-sin respuesta}"
+        else
+            printf "  %-16s %8s ms  %s\n" "$ns" "$lat" "${status:-?}"
+        fi
+    done
+}
+
+dns_via_dot() {
+    local bin
+    bin="${LZT_DNS_PROBE:-$HOME/.local/bin/lzt-dns-probe}"
+    if [[ ! -x "$bin" ]]; then
+        echo "  (DoT: falta ${bin} — compilar con: make -C tools/linux-diag dns-probe)"
+        return 0
+    fi
+    "$bin" -mode dot -qtype a
+}
+
+# El resolver REAL en uso: el que el stack del host usa de verdad. Es la
+# única cifra que importa para "las apps resuelven o cuelgan".
+dns_runtime() {
+    local t0 t1
+    echo "=== Resolver EN USO (systemd-resolved) ==="
+    resolvectl status 2>/dev/null \
+        | grep -E "^Link |Current DNS Server|DNS Servers|Default Route" \
+        | sed 's/^/  /'
+    t0=$(date +%s%3N)
+    resolvectl query --type=A "$DNS_PROBE_NAME" >/dev/null 2>&1 || true
+    t1=$(date +%s%3N)
+    printf "  latencia real (resolvectl query %s): %d ms\n" "$DNS_PROBE_NAME" $((t1 - t0))
+
+    # example.com se mide aparte: es el nombre que el ONT filtra en DNS plano.
+    # Si el stack resuelve (DoT) mientras el plano no, la diferencia es el filtro.
+    t0=$(date +%s%3N)
+    resolvectl query --type=A example.com >/dev/null 2>&1 || true
+    t1=$(date +%s%3N)
+    printf "  latencia real (resolvectl query example.com): %d ms  [filtrado en DNS plano por el ONT]\n" $((t1 - t0))
+}
+
+cmd_dns() {
+    local mode="${1:-all}"
+    case "$mode" in
+        udp) dns_via_dig udp ;;
+        tcp) dns_via_dig tcp ;;
+        dot) dns_via_dot ;;
+        all) dns_via_dig udp; echo; dns_via_dot; echo; dns_runtime ;;
+        *)   die "dns: modo '${mode}' no valido (udp|tcp|dot|all)" ;;
+    esac
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# bloat / topo / ab — delegan en los scripts hermanos
+# ─────────────────────────────────────────────────────────────────────────────
+
+cmd_bloat() {
+    local script="${SCRIPT_DIR}/lzt-wan-bloat"
+    [[ -x "$script" ]] || die "lzt-wan-bloat no encontrado junto al dispatcher (${script})"
+    exec "$script" "$@"
+}
+
+cmd_topo() {
+    local script="${SCRIPT_DIR}/lzt-net-topo"
+    [[ -x "$script" ]] || die "lzt-net-topo no encontrado junto al dispatcher (${script})"
+    exec "$script" "$@"
+}
+
+cmd_ab() {
+    local script="${SCRIPT_DIR}/lzt-net-ab"
+    [[ -x "$script" ]] || die "lzt-net-ab no encontrado junto al dispatcher (${script})"
+    exec "$script" "$@"
+}
+
 # Dispatch happens in the case below; preflight (container + tool check)
 # runs ONLY for subcommands that actually need the distrobox exports
-# (st, i3, mtr, trace). Help, host, and version work without them.
+# (st, i3, mtr, trace). Help, host, dns, bloat, topo, ab and version work
+# without them.
 
 cmd="${1:-help}"
 shift || true
@@ -139,7 +265,7 @@ case "$cmd" in
             printf "  %s\n" "${wl_arr[@]}"
             # Link quality from /proc/net/wireless
             if [ -r /proc/net/wireless ]; then
-                printf "\n=== /proc/net/wireless ===\n"
+                echo "  (/proc/net/wireless)"
                 awk 'NR>2 {printf "  %s\n", $0}' /proc/net/wireless
             fi
         else
@@ -159,6 +285,18 @@ case "$cmd" in
         else
             echo "  (no gateway detected)"
         fi
+        ;;
+    dns)
+        cmd_dns "${1:-all}"
+        ;;
+    bloat)
+        cmd_bloat "${1:-run}"
+        ;;
+    topo)
+        cmd_topo
+        ;;
+    ab)
+        cmd_ab "${1:-}" "${2:-}"
         ;;
     version)
         # Cada herramienta puede faltar: se imprime su estado sin abortar el

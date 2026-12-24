@@ -24,6 +24,10 @@ PATH via `distrobox-export --bin`.
 | `mtr` | `mtr`            | Accepts all native flags (`-c`, `-w`, `-J`, etc.) |
 | `trace` | `traceroute`   | Accepts all native flags |
 | `host` | host sysfs + iproute2 | Local-only nic auto-detect (interfaces, default route, wireless quality, DNS resolvers, gateway ping) |
+| `dns` | `dig` + Go DoT probe | Which resolver answers, over which transport, and how fast |
+| `bloat` | `lzt-wan-bloat` | Queue inflation of the real uplink while downloading |
+| `topo` | `lzt-net-topo` | Full effective topology (NM, routes, DNS per link, tailscale, FUSE, watchdog, bus) |
+| `ab` | `lzt-net-ab` | The same probe forced through two interfaces (Wi-Fi vs cable) |
 | `version` | all four binaries | One-liner with versions + container name |
 | `-h`, `--help`, `help`, no args | — | Extracted from script doc block via sed |
 
@@ -76,6 +80,38 @@ lzt-netdiag host
 
 # Confirm all 4 binaries are exported and which container they're in
 lzt-netdiag version
+```
+
+## Link diagnostics (host-side)
+
+Since 2026-12-24 the dispatcher also carries the probes the Debian host needs
+but the distrobox does not provide. They live next to this file
+(`tools/linux-diag/`) so the repo stays the single source of truth; the host
+keeps **symlinks**, never copies (two identical copies with a different mtime
+is a silent divergence waiting to happen).
+
+| Subcommand | What it answers | Measured example (2026-12-24) |
+|---|---|---|
+| `dns [udp\|tcp\|dot\|all]` | Which resolver answers, over which transport, and how fast | 26,6 ms via DoT to 1.1.1.1; `getent hosts` 78 s → 0,03 s after the profile fix |
+| `bloat [label] [bytes]` | Queue inflation of the real uplink while downloading | Wi-Fi 2,4 GHz +18,4 ms → cable +3,8 ms |
+| `topo` | Full effective topology (NM, routes, DNS per link, tailscale, FUSE, watchdog, bus) | — |
+| `ab [iface-a] [iface-b]` | The same probe forced through two interfaces | 37,5 → 180,1 Mbit/s (cable vs Wi-Fi) |
+
+### Why a Go binary for the DNS probe
+
+`dns` uses `dig` for UDP/TCP (it is the only client allowed to reach port 53
+from the assistant sandbox) and a small Go binary for DNS-over-TLS. The Go
+probe exists because a Python probe of the same host received **no UDP answer
+at all** across eleven query variants (EDNS0, EDNS COOKIE, AD, CD,
+`connect()` vs `sendto()`) while `dig` answered in 31 ms — the fault was in
+the probe, not in the link. A static binary keeps the interpreter out of the
+path, and TLS needs the correct SNI per resolver (`cloudflare-dns.com`,
+`dns.quad9.net`, `dns.google`).
+
+```sh
+make -C tools/linux-diag dns-probe   # build ~/.local/bin/lzt-dns-probe
+make -C tools/linux-diag install     # symlinks for the shell scripts
+make -C tools/linux-diag check       # bash -n + go vet
 ```
 
 ## Exit codes

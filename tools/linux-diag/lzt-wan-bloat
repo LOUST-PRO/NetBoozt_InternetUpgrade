@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# lzt-wan-bloat — mide la INFLACION de RTT (gateway + externo) durante una
+# descarga WAN real. A/B reutilizable: mismo script antes y despues del cable.
+#
+# Uso: lzt-wan-bloat <label> [bytes_descarga] [gw] [ext]
+#
+# Por qué existe: el bufferbloat se ve en la INFLACION (latencia en reposo vs
+# latencia con el uplink saturado), no en la latencia media. Medido
+# 2026-12-24 en este host: WiFi 2,4 GHz +18,4 ms / cable +3,8 ms — misma
+# latencia idle (~2 ms), Outdoor distinto: la cola del emisor.
+#
+# El gateway se autodetecta de la ruta por defecto. Hardcodearlo fue el bug
+# que dejó la sonda apuntando al router del edificio (192.168.1.254) durante
+# meses después del cambio de ONT.
+set -uo pipefail
+
+LABEL="${1:-run}"
+BYTES="${2:-50000000}"
+GW="${3:-$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')}"
+GW="${GW:-192.168.101.1}"
+EXT="${4:-8.8.8.8}"
+URL="https://speed.cloudflare.com/__down?bytes=${BYTES}"
+
+DIR="/tmp/lzt-wan-bloat-${LABEL}"
+mkdir -p "$DIR"
+
+# stats <fichero ping -D>  ->  "n mediana max"
+stats() {
+  awk -F'time=' '/time=/{split($2,a," "); v[++n]=a[1]+0} END{
+    if(n==0){print "0 0 0"; exit}
+    for(i=1;i<=n;i++) for(j=i+1;j<=n;j++) if(v[i]>v[j]){t=v[i];v[i]=v[j];v[j]=t}
+    m=(n%2==1)? v[(n+1)/2] : (v[n/2]+v[n/2+1])/2
+    printf "%d %.2f %.2f\n", n, m, v[n]
+  }' "$1" 2>/dev/null
+}
+
+echo "=== label=${LABEL} gw=${GW} ext=${EXT} bytes=${BYTES} ==="
+
+# ---------- BASELINE (8 s, sin carga) ----------
+ping -D -i 0.2 -W 1 "$GW"  > "$DIR/base-gw.txt"  2>&1 &
+P1=$!
+ping -D -i 0.2 -W 1 "$EXT" > "$DIR/base-ext.txt" 2>&1 &
+P2=$!
+sleep 8
+kill $P1 $P2 2>/dev/null; wait $P1 $P2 2>/dev/null
+
+# ---------- CARGA (descarga WAN) ----------
+ping -D -i 0.2 -W 1 "$GW"  > "$DIR/load-gw.txt"  2>&1 &
+P3=$!
+ping -D -i 0.2 -W 1 "$EXT" > "$DIR/load-ext.txt" 2>&1 &
+P4=$!
+sleep 1
+curl -s -o /dev/null \
+  -w 'DL bytes=%{size_download} t=%{time_total}s speed=%{speed_download}B/s dns=%{time_namelookup}s\n' \
+  "$URL" --max-time 90
+kill $P3 $P4 2>/dev/null; wait $P3 $P4 2>/dev/null
+
+read -r nBG bG bGX <<< "$(stats "$DIR/base-gw.txt")"
+read -r nBE bE bEX <<< "$(stats "$DIR/base-ext.txt")"
+read -r nLG lG lGX <<< "$(stats "$DIR/load-gw.txt")"
+read -r nLE lE lEX <<< "$(stats "$DIR/load-ext.txt")"
+
+echo "--- gateway ${GW} ---"
+echo "  reposo : n=${nBG} med=${bG} ms  max=${bGX} ms"
+echo "  carga  : n=${nLG} med=${lG} ms  max=${lGX} ms"
+echo "--- externo ${EXT} ---"
+echo "  reposo : n=${nBE} med=${bE} ms  max=${bEX} ms"
+echo "  carga  : n=${nLE} med=${lE} ms  max=${lEX} ms"
+awk -v a="$bG" -v b="$lG" -v c="$bE" -v d="$lE" 'BEGIN{
+  printf "--- INFLACION ---\n  gateway : %+.1f ms\n  externo : %+.1f ms\n", b-a, d-c}'
+echo "ficheros: $DIR"

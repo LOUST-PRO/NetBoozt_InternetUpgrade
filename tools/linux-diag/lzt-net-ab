@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# lzt-net-ab — A/B de la MISMA sonda a traves de dos interfaces.
+#
+# Sirve para responder "¿el cable cambio algo?" con numeros del mismo host,
+# a la misma hora y con la misma carga: se fuerza la salida por cada interfaz
+# (`ping -I`, `curl --interface`) y se mide latencia, dispersion y caudal.
+#
+# Uso: lzt-net-ab [iface-a] [iface-b] [host-externo]
+#   sin argumentos: autodetecta ethernet + wifi
+set -uo pipefail
+
+GW="$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')"
+EXT="${3:-1.1.1.1}"
+
+auto_ifaces() {
+    local eth="" wifi=""
+    for i in /sys/class/net/*; do
+        local d; d="$(basename "$i")"
+        [[ "$d" == "lo" || "$d" == "tailscale"* ]] && continue
+        if [[ -d "$i/wireless" ]]; then
+            [[ -z "$wifi" ]] && wifi="$d"
+        elif [[ -r "$i/speed" ]]; then
+            [[ -z "$eth" ]] && eth="$d"
+        fi
+    done
+    printf '%s %s\n' "${eth:-enp2s0}" "${wifi:-wlp3s0}"
+}
+
+if [[ $# -ge 1 && -n "$1" ]]; then A="$1"; else
+    read -r A B <<< "$(auto_ifaces)"; B="${2:-${B}}"
+fi
+[[ $# -ge 2 && -n "$2" ]] && B="$2"
+: "${B:=wlp3s0}"
+
+# mdev <fichero ping> -> desviacion media (jitter)
+mdev() {
+    awk -F'time=' '/time=/{split($2,a," "); v[++n]=a[1]+0} END{
+        if(n<2){print "-"; exit}
+        for(i=1;i<=n;i++) for(j=i+1;j<=n;j++) if(v[i]>v[j]){t=v[i];v[i]=v[j];v[j]=t}
+        s=0; for(i=1;i<=n;i++) s+=v[i]
+        mean=s/n; ss=0; for(i=1;i<=n;i++) ss+=(v[i]-mean)^2
+        printf "%.2f", sqrt(ss/(n-1))
+    }' "$1" 2>/dev/null
+}
+
+probe_iface() {
+    local iface="$1" dir="/tmp/lzt-net-ab-${iface}"
+    mkdir -p "$dir"
+    printf '\n=== %s ===\n' "$iface"
+
+    if [[ -r "/sys/class/net/$iface/carrier" ]]; then
+        printf '  carrier : %s\n' "$(cat "/sys/class/net/$iface/carrier")"
+    fi
+    if [[ -r "/sys/class/net/$iface/speed" ]]; then
+        printf '  speed   : %s Mbps\n' "$(cat "/sys/class/net/$iface/speed")"
+    fi
+
+    ping -I "$iface" -D -i 0.2 -W 1 -c 30 "$GW" > "$dir/gw.txt" 2>&1
+    ping -I "$iface" -D -i 0.2 -W 1 -c 30 "$EXT" > "$dir/ext.txt" 2>&1
+
+    printf '  gateway %-14s med=%s ms  mdev=%s ms  max=%s ms\n' "$GW" \
+        "$(awk -F'time=' '/time=/{split($2,a," "); v[++n]=a[1]+0} END{if(n){for(i=1;i<=n;i++)for(j=i+1;j<=n;j++)if(v[i]>v[j]){t=v[i];v[i]=v[j];v[j]=t} m=(n%2==1)?v[(n+1)/2]:(v[n/2]+v[n/2+1])/2; printf "%.2f", m}}' "$dir/gw.txt")" \
+        "$(mdev "$dir/gw.txt")" \
+        "$(awk -F'time=' '/time=/{split($2,a," "); v[++n]=a[1]+0} END{if(n){mx=0; for(i=1;i<=n;i++) if(v[i]>mx) mx=v[i]; printf "%.1f", mx}}' "$dir/gw.txt")"
+    printf '  externo %-14s med=%s ms  mdev=%s ms  max=%s ms\n' "$EXT" \
+        "$(awk -F'time=' '/time=/{split($2,a," "); v[++n]=a[1]+0} END{if(n){for(i=1;i<=n;i++)for(j=i+1;j<=n;j++)if(v[i]>v[j]){t=v[i];v[i]=v[j];v[j]=t} m=(n%2==1)?v[(n+1)/2]:(v[n/2]+v[n/2+1])/2; printf "%.2f", m}}' "$dir/ext.txt")" \
+        "$(mdev "$dir/ext.txt")" \
+        "$(awk -F'time=' '/time=/{split($2,a," "); v[++n]=a[1]+0} END{if(n){mx=0; for(i=1;i<=n;i++) if(v[i]>mx) mx=v[i]; printf "%.1f", mx}}' "$dir/ext.txt")"
+
+    # Caudal por interfaz (8 s de descarga por Cloudflare)
+    local dl
+    dl="$(curl -s -o /dev/null --interface "$iface" --max-time 12 \
+        -w '%{speed_download}' "https://speed.cloudflare.com/__down?bytes=20000000" 2>/dev/null || echo 0)"
+    awk -v s="$dl" 'BEGIN{printf "  caudal : %.1f Mbit/s (8 s de descarga por esa interfaz)\n", s*8/1000000}'
+}
+
+echo "A/B de interfaces — gateway=${GW} externo=${EXT}"
+probe_iface "$A"
+probe_iface "$B"
+echo
+echo "ficheros: /tmp/lzt-net-ab-<iface>"
