@@ -74,6 +74,10 @@
         "primary": "200.33.146.217",
         "secondary": "200.33.146.218"
       },
+      "Telcable/Quattrocom": {
+        "primary": "1.1.1.1",
+        "secondary": "8.8.8.8"
+      },
       "Totalplay": {
         "primary": "189.203.0.2",
         "secondary": "189.203.0.3"

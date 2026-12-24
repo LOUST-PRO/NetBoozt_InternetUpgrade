@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### 🔧 Changed
+- `tools/linux-diag`: `lzt-netdiag` is now the single source of truth for the
+  host's network probes. New subcommands — `dns` (which resolver answers, over
+  which transport), `bloat` (queue inflation of the real uplink), `topo`
+  (effective topology dump), `ab` (same probe through two interfaces) — plus
+  the sibling scripts `lzt-wan-bloat`, `lzt-net-topo` and `lzt-net-ab`. The
+  host keeps symlinks into this directory instead of copies.
+- `tools/linux-diag/dnsprobe`: new Go probe for DNS-over-TLS (853) with the
+  correct SNI per resolver. A Python probe of the same host got **no UDP
+  answer across eleven query variants** while `dig` answered in 31 ms, so the
+  DoT path needs a binary without an interpreter in the middle.
+- `shared/dns_servers.json`: added the `Telcable/Quattrocom` provider — the
+  values are the ones that ONT hands out over DHCP (1.1.1.1 / 8.8.8.8).
+
+### 🐛 Fixed
+- `platforms/tauri/src/lib/tauri-bridge.ts`: the DNS mock no longer lists
+  `192.168.1.254` (the gateway of the building's Telmex router — a network
+  this host has not been on since the ONT changed) and now mirrors the real
+  chain: 1.1.1.1 (DoT), the ONT's own resolver, and the Tailscale peer as
+  fallback on Wi-Fi.
+
+### ℹ️ About this change
+Everything here is measured on the Debian host after the Ethernet cable was
+moved from the building's Telmex router to a dedicated Huawei GPON ONT
+(HGW-91EF61, Telecable/Quattrocom). No app behaviour changed: the mock still
+feeds the diagnostics panel, but it no longer describes a network that does
+not exist.
+
+---
+
 ## [3.1.1] - 2026-07-28
 
 ### 📝 Changed

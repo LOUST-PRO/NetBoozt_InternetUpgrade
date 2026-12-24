@@ -53,15 +53,21 @@ const MOCK_TCP_SETTINGS = {
     tail_loss_probe: 'enabled',    // Sondeo de pérdida de cola
 };
 
-// Mock DNS basado en configuración real (Ethernet tiene fallback chain completo)
+// Mock DNS basado en configuración real. Medido 2026-12-24 sobre el ONT
+// Huawei HGW-91EF61 (Telcable/Quattrocom): el DHCP de ese ONT entrega
+// 1.1.1.1 + 192.168.101.1 (el propio ONT) + 8.8.8.8, y el host resuelve
+// por DNS-over-TLS a 1.1.1.1 en 26,6 ms.
+// El 192.168.1.254 que figuraba aquí era el gateway del router del edificio
+// (Alcatel-Lucent I-240W-A de Telmex): ya no pertenece a esta red.
 const MOCK_DNS_CONFIG = {
-    servers: ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4', '9.9.9.9', '208.67.222.222', '192.168.1.254'],
+    servers: ['1.1.1.1', '192.168.101.1', '8.8.8.8', '9.9.9.9', '1.0.0.1'],
     is_dhcp: false
 };
 
-// DNS para Wi-Fi (más simple)
+// DNS para Wi-Fi (mismo ONT; el peer Tailscale queda como respaldo y
+// MagicDNS resuelve los nombres del tailnet)
 const MOCK_DNS_WIFI = {
-    servers: ['8.8.8.8', '8.8.4.4'],
+    servers: ['1.1.1.1', '100.105.255.58', '100.100.100.100', '8.8.8.8'],
     is_dhcp: false
 };
 
